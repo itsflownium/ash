@@ -1,0 +1,366 @@
+\documentclass[10pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{caption}
+\usepackage[numbers,sort&compress]{natbib}
+\usepackage{xurl}
+\usepackage[colorlinks=true,linkcolor=blue!50!black,citecolor=blue!50!black,urlcolor=blue!50!black,bookmarksnumbered=true,bookmarksopen=true,pdftitle={ASH: When Does Per-Token Halting Pay in Looped Transformers?},pdfauthor={Flownium}]{hyperref}
+\usepackage{float}
+\usepackage{tocloft}
+\setlength{\cftbeforesecskip}{1.5pt}
+\setlength{\cftbeforetoctitleskip}{4pt}
+\setlength{\cftaftertoctitleskip}{4pt}
+\renewcommand{\cfttoctitlefont}{\large\bfseries}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric}
+
+\newcommand{\pending}[1]{\textcolor{orange!80!black}{[\textbf{Pending:} #1]}}
+\newcommand{\ttt}[1]{\texttt{#1}}
+\captionsetup{font=small,labelfont=bf}
+
+\title{\textbf{ASH: Activation Snapshot Halting}\\[4pt]\large When Does Per-Token Halting Pay in Looped Transformers?}
+\author{Flownium}
+\date{Draft, December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Looped (recurrent-depth) language models run the same core block several times per token, which suggests spending fewer passes on easy tokens. We ask when per-token halting actually saves decode time, using ASH, a training-free wrapper that decides before every extra pass whether to run it and fills halted tokens' per-pass caches from their last completed pass. We measure savings against a fast baseline. ASH includes a CUDA-graph decode engine that is 1.2--7.9$\times$ faster than each model's own \ttt{generate()} at fixed depth on Huginn-0125, Ouro-1.4B/2.6B-Thinking, TML-d24-varloop-research and Inkling 2 Mini. Against that engine, halting paid off in our measurements only when three conditions held. First, the loop must be deep. At batch size 1, gating cuts Huginn's 32-step decode latency by 45\% and Ouro's 4-pass latency by 14--17\%, and saves little or nothing on TML and Inkling 2 Mini. Second, a pass must cost much more than a halting decision. On a faster GPU (H200) the batch-1 saving on Ouro-1.4B falls from 14\% to 1\%, although the gate still skips 16\% of passes. Third, beyond batch size 1, all rows must halt together, at least in our batched decoder, which does not yet use graph replay. With eight different prompts per batch on an H200, only Huginn keeps a saving (16\%), while Ouro and TML gain nothing or slow down by up to 6\%. A perplexity tolerance also does not fully protect long generations, since the deployed setting costs Ouro-1.4B 4 of 32 HumanEval problems. Finally, ASH was built around an entry snapshot that measures how many MLP features the next pass newly activates. This signal ranks halting decisions within 0.03 AUROC of the free hidden-state change on Huginn, Ouro and TML and is less predictive than output-distribution signals on every model. Code and calibrated checkpoints are released.
+\end{abstract}
+
+{\footnotesize\setcounter{tocdepth}{2}\renewcommand{\contentsname}{Contents}\tableofcontents}
+\vspace{6pt}
+
+\section{Introduction}
+Recurrent-depth models make depth a knob: Huginn unrolls its 4-layer core a configurable number of times, 32 by default~\citep{geiping2025huginn}, Ouro repeats its whole stack 4 times~\citep{ouro2025}, and TML-d24-varloop-research loops a 12-layer core 1--5 times~\citep{tml2026varloop}. Inkling 2 Mini~\citep{inkling2mini} shares TML's architecture but always runs 3 passes. Setting the knob per token at decode time looks like free speed, since easy tokens could stop early while hard tokens keep thinking. This paper asks when that speed is real.
+
+To answer it we built ASH, a training-free wrapper for looped models. It halts tokens with a calibrated cascade of checks, keeps the per-pass KV caches consistent when tokens halt at different depths, and deploys a gated configuration only if it measures faster than full depth within a perplexity tolerance. Measuring savings fairly also required a faster baseline. The models' own decoders are launch-bound, and ASH replays each decode step as CUDA graphs instead. ASH began with a hypothesis, that the share of MLP features the next pass newly activates is a better halting signal than cheap or output-based alternatives, and its central check, an \emph{entry snapshot} of the next pass, is built around that idea. Our findings:
+\begin{enumerate}
+\item \textbf{The baseline matters.} The graph-replayed engine alone is 1.2--7.9$\times$ faster than each model's own \ttt{generate()} at fixed depth, and every gated saving below is measured against it (\S\ref{sec:engine}).
+\item \textbf{Halting pays with deep loops.} At batch size 1, gating cuts Huginn's 32-step decode latency by 45\% and Ouro's by 14--17\%, while TML and Inkling 2 Mini, which gate over at most two passes, gain little or nothing (\S\ref{sec:gated}).
+\item \textbf{The saving depends on the GPU and the batch.} On a faster GPU the batch-1 saving on Ouro-1.4B falls from 14\% to 1\%, consistent with decisions costing about as much as the pass time they save. In batches of different prompts only Huginn keeps a saving. The gate still skips passes, but in our batched decoder, which runs without graph replay, a batch saved time only when all of its rows halted. Timing with one repeated prompt, as auto mode did, overstates the saving (\S\ref{sec:mixed}).
+\item \textbf{Perplexity is not enough.} A setting within 1\% of full-depth perplexity costs Ouro-1.4B 4 of 32 HumanEval problems, while Huginn, Ouro-2.6B and TML stay within two problems of full depth (\S\ref{sec:acc}).
+\item \textbf{The novelty hypothesis fails.} Out of sample, the snapshot's novelty signal ranks halting decisions about as well as the free hidden-state change on Huginn, Ouro and TML, and worse than signals that read the output distribution on every model (\S\ref{sec:cp2}).
+\item \textbf{Cache handling matters.} When tokens halt at different depths, filling their deeper cache slots from their last pass keeps perplexity closer to full depth than leaving the slots empty and masked, by a wide margin on Huginn (\S\ref{sec:kv}).
+\end{enumerate}
+We release the engine, adapters for three model families, calibrations, GPTQ and GGUF exports, and calibrated checkpoints (\S\ref{sec:impl}).
+
+\section{Background and related work}
+\paragraph{Looped models.} Universal Transformers share weights across depth~\citep{dehghani2019universal}. Huginn-0125~\citep{geiping2025huginn} has a 2-layer prelude, a 4-layer recurrent core fed \ttt{adapter(concat(state, embeddings))} from a random initial state, and a 2-layer coda. Ouro~\citep{ouro2025} loops its whole 24- or 48-layer stack and trains a per-step exit gate. TML-d24-varloop-research~\citep{tml2026varloop} loops layers 6--17 of a 24-layer MoE model (128 experts, top-8). Each pass after the first restarts from the pre-loop states and reads rank-64 gated \emph{messages} from the previous pass. It was trained on 1--5 passes and post-trained at 3.
+
+\paragraph{Adaptive computation.} ACT~\citep{graves2016act}, PonderNet~\citep{banino2021pondernet} and mixture-of-depths~\citep{raposo2024mod} learn to halt or skip with a trained head or router, and Ouro's exit gate is such a head. Training-free exits read the output distribution at intermediate depths~\citep{schuster2022calm}, and Huginn ships zero-shot criteria (consecutive KL, entropy change, latent change, argmax stability, cosine). The output-based criteria pay for the coda and output head at every check, and all of them judge the pass just computed. ASH is also training-free but looks into the \emph{next} pass.
+
+\paragraph{Per-pass caches.} In all three families each (pass, layer) has its own KV cache slot, and TML adds four short-convolution states per layer. Per-token halting therefore leaves holes in deeper passes that later tokens attend to.
+
+\section{Method}
+\begin{figure}[t]
+\centering
+\resizebox{\linewidth}{!}{%
+\begin{tikzpicture}[
+  node distance=4mm and 7mm, font=\small,
+  box/.style={draw, rounded corners=2pt, align=center, minimum height=9mm, inner sep=3pt},
+  dec/.style={draw, diamond, aspect=2.4, align=center, inner sep=0.5pt, font=\footnotesize},
+  halt/.style={box, fill=gray!10},
+  go/.style={box, fill=blue!10, draw=blue!60!black},
+  arr/.style={-{Latex[length=2mm]}, thick}]
+\node[box] (p) {passes $1..p$\\done};
+\node[dec, right=of p] (s0) {stage 0\\$<\tau_0$?};
+\node[dec, right=of s0] (s1) {entry snapshot\\score};
+\node[dec, right=of s1] (sm) {mid-core\\$<\tau_{\mathrm{mid}}$?};
+\node[go, right=of sm] (fin) {finish pass\\(reuse snapshot)};
+\node[halt, below=9mm of s1] (h) {halt: fill deeper\\cache slots, coda};
+\draw[arr] (p) -- (s0);
+\draw[arr] (s0) -- node[above, font=\footnotesize]{no} (s1);
+\draw[arr] (s1) -- node[above, font=\footnotesize]{between} (sm);
+\draw[arr] (sm) -- node[above, font=\footnotesize]{no} (fin);
+\draw[arr] (s1.north) -- ++(0,6mm) -| node[pos=0.25, above, font=\footnotesize]{$>\tau_{\mathrm{high}}$} (fin.north);
+\draw[arr] (s0.south) |- node[pos=0.25, left, font=\footnotesize]{yes} (h.west);
+\draw[arr] (s1.south) -- node[right, font=\footnotesize]{$<\tau_{\mathrm{low}}$} (h.north);
+\draw[arr] (sm.south) |- node[pos=0.25, right, font=\footnotesize]{yes} (h.east);
+\end{tikzpicture}}
+\caption{The gate before each extra pass. Stage 0 uses only the last two pass outputs; the entry snapshot runs attention plus MLP units $0..k{-}1$ of the next pass's first core layer; the mid-core check runs only for uncertain tokens. Continuing tokens reuse all snapshot work.}
+\label{fig:cascade}
+\end{figure}
+
+\subsection{Decode loop and cascade}
+Prefill runs at full depth so every per-pass cache slot exists for prompt tokens. Each decode step runs the prelude once, forces passes up to \ttt{min\_passes}, and before each further pass applies the cascade of Figure~\ref{fig:cascade}. \textbf{Stage 0} scores the last two pass outputs: relative state change, or a model's own signal (Ouro's exit-gate probability; the change in TML's next-pass messages). \textbf{Entry snapshot}: run the next pass's first core layer with attention in full and MLP units $0..k{-}1$ only ($k\approx 10\%$ of the width, a multiple of 32), and score it against the same units on the previous pass. \textbf{Mid-core}: the same at core layer $L/2$, only for tokens between $\tau_{\mathrm{low}}$ and $\tau_{\mathrm{high}}$. A continuing token finishes the snapshotted layer by computing units $k..$ and adding them to the partial output, which is exact. For Huginn's deep unroll, the gate checks only every second step and halts a token only after two consecutive halt votes (stride and patience, Table~\ref{tab:models}). A chunk mode decides once per 4 tokens.
+
+\subsection{Importance-ordered snapshot units}
+MLP hidden units are permutation-invariant, so we reorder them once, offline, making the snapshot slice contiguous. Each unit's leverage is the correlation between its cross-pass change $|\Delta a_i|$ and $\log \mathrm{KL}(q_p \,\|\, q_P)$. The slice holds the top-leverage units (70\%) and random units (30\%), so that units the ranking misjudges are still sampled. MoE layers are permuted per expert, and experts with fewer than 2{,}000 calibration tokens shift their slice from top-leverage units toward random ones.
+
+\subsection{Scores}
+With per-layer RMS $r$ and $\alpha=0.5$, a unit's state is $+1$ above $\alpha r$, $-1$ below $-\alpha r$ and $0$ otherwise for signed activations ($0/{+}1$ for ReLU). \emph{Novelty} is the fraction of snapshot units that newly fire or flip sign versus the previous pass (``union'': versus any earlier pass). The continuous score is
+\begin{equation}
+\Delta=\frac{\lVert a^{(p+1)}_S-a^{(p)}_S\rVert_2}{\lVert a^{(p)}_S\rVert_2+\epsilon}.
+\end{equation}
+For MoE layers a newly routed expert's previous activation counts as zero and $\Delta$ is taken on the experts' summed output in the shared residual space. Calibration picks the best single score by AUROC and also fits a \emph{hybrid} logistic combination of all snapshot scores.
+
+\subsection{Per-pass caches under halting}
+When a token halts after pass $p$, its slots for passes $p{+}1..P$ are filled with its pass-$p$ keys, values and convolution states. Any entry the snapshot already wrote is overwritten, and convolution buffers roll forward from a pre-step copy. Leaving the slots empty and masked is kept as an ablation. An optional indexed store makes deeper slots point at the pass-$p$ entry instead of copying it.
+
+\subsection{Calibration and auto mode}
+On held-out prompts we run all passes teacher-forced and label a decision ``still thinking'' if $\mathrm{KL}(q_p\|q_P)\ge 0.05$ or the argmax differs from the final pass. A \emph{false stop} is a halt at a decision labelled ``still thinking'', and the false-stop rate is the share of tokens that have one. We simulate the exact cascade---patience, stride and per-path FLOPs included---over a grid of $(\tau_0,\tau_{\mathrm{low}},\tau_{\mathrm{high}},\tau_{\mathrm{mid}})$ and keep the cheapest setting whose false-stop rate is at most 2\%, 5\% or 10\% (presets conservative, balanced, fast). Because FLOPs do not predict wall-clock time, auto mode then measures every gated mode, cascade variant and threshold preset in the real decode loop, recording perplexity on disjoint held-out text and milliseconds per decode step at batch sizes 1 and 8. It deploys the fastest configuration that is within 1\% of full-depth perplexity and at least 3\% faster, and otherwise keeps full depth.
+
+\section{Implementation}\label{sec:impl}
+\paragraph{Adapters and equivalence.} An adapter exposes prelude, pass input, a core layer (full, snapshot or finish) and coda over our per-pass cache. Huginn and Ouro are rebuilt from their own modules. TML calls its own prelude, coda, attention and convolution modules through a cache shim and re-implements only the loop layer, so that the snapshot can split its MoE. Every \ttt{wrap()} checks equivalence: in fp32 Huginn and Ouro match their own forward to $\sim$$10^{-6}$ relative. TML loads only in bf16, where even its incremental decode differs from its full forward, so we measure that difference as a noise floor and require our error to stay within 1.5$\times$ of it. Unknown looped models are described by a \ttt{LoopSpec}, and ordinary transformers are refused.
+
+\paragraph{Speed.} Eager decode of these models is launch-bound (\S\ref{sec:engine}). We replay each piece of a batch-1 decode step---layer ranges, snapshots, finishes and the scoring function---as CUDA graphs keyed by pass and context-length bucket. A decision then costs one small read-back. Graph replay currently covers batch 1 only, and larger or padded batches run eagerly. Three Triton~\citep{tillet2019triton} kernels help: a fused gate score; an expert-indexed GEMV for decode-time MoE (PyTorch's grouped matmul could not be graph-captured on this build); and a single-pass GPTQ int4 dequantization. The last is bit-identical to the reference path and about 31$\times$ faster per Huginn-sized layer (18.9\,ms $\to$ 0.61\,ms), within 1.6$\times$ of a plain bf16 matmul. On TML-family models the eager path pads attention keys to the graph's length bucket and uses the same decode-time experts, so graph replay and eager decoding produce identical logits (maximum difference 0.0 on Inkling 2 Mini at 3 and 5 passes).
+
+\paragraph{Tooling.} The package provides \ttt{ash.wrap()}, a CLI (\ttt{doctor}, \ttt{init}, \ttt{inspect}, \ttt{calibrate}, \ttt{serve}, \ttt{export}, \ttt{mcp}) with JSON output and guardrails for unattended agents, an OpenAI-compatible server whose responses report passes per token, and an MCP server. It also supports GPTQ~\citep{frantar2023gptq} (a quantizer, a \ttt{QuantLinear} the adapters read unchanged, exact permutation of packed int4 weights) and GGUF~\citep{ggml} (Q8\_0/Q4\_0 export, dequantizing loader). Units are permuted before quantizing. The test suite has 181 toy and unit tests (157 of which also run in CPU-only CI) and 10 real-model tests.
+
+\section{Experimental setup}
+All runs except those in \S\ref{sec:mixed} use an NVIDIA RTX PRO 6000 Blackwell (96\,GB; the task-accuracy runs used a second machine with the same GPU), greedy decoding, PyTorch 2.14 with CUDA 13, and Transformers 5.24 (TML, Inkling 2 Mini) or 4.54 (Huginn, Ouro). Weights are bf16, except Inkling 2 Mini's experts, which run from its official NVFP4 checkpoint, and the quantized exports of \S\ref{sec:quant}.
+\begin{table}[H]
+\centering\small
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{lllll}
+\toprule
+Model & Core loop & Passes gated & Snapshot $k$ & MLP\\
+\midrule
+TML-d24-varloop-research & layers 6--17 of 24; MoE 128, top-8 & 3 $\to$ 5 & 128 / 1{,}152 per expert & softcapped SwiGLU\\
+Ouro-1.4B-Thinking & whole 24-layer stack & 1 $\to$ 4 & 576 / 5{,}632 & SwiGLU\\
+Ouro-2.6B-Thinking & whole 48-layer stack & 1 $\to$ 4 & 576 / 5{,}632 & SwiGLU\\
+Huginn-0125 & 4-layer core & 4 $\to$ 32 (patience 2, stride 2) & 1{,}792 / 17{,}920 & gated SiLU\\
+Inkling 2 Mini & layers 6--17 of 24; MoE 128, top-8; NVFP4 & 1 $\to$ 3 & 128 / 1{,}152 per expert & softcapped SwiGLU\\
+\bottomrule
+\end{tabular}}
+\caption{Models and gate settings. TML was post-trained at 3 passes, so gating decides whether to spend passes 4--5; Inkling 2 Mini always runs 3 passes, so gating decides whether to stop after 1 or 2.}
+\label{tab:models}
+\end{table}
+
+\paragraph{Data.} Calibration: WikiText-103~\citep{merity2017wikitext} train, GSM8K~\citep{cobbe2021gsm8k} train (question + chain-of-thought answer) and CodeParrot~\citep{codeparrot} validation, in equal thirds; 30--48 prompts of 256--384 tokens (6k--13k tokens per model). Auto mode measures perplexity on 4--6 further prompts of 96--128 tokens from the same pools and times decoding at batch sizes 1 and 8, with one prompt repeated across the batch. Out-of-sample evaluation (\S\ref{sec:cp2}): WikiText-103 test, GSM8K test and HumanEval~\citep{chen2021humaneval} (prompt + solution), 8 texts each, 256 tokens.
+
+\paragraph{Baselines.} Full depth; state change and cosine change (free); Ouro's trained exit gate and TML's message lookahead (near-free); consecutive-pass logit KL, entropy, entropy change, top-probability confidence and argmax change, each paying the coda plus output head per check; ASH with uniform units and with all units.
+
+\section{Results}
+We first measure the decode engine at fixed depth (\S\ref{sec:engine}) and then what gating adds to it: speed and perplexity (\S\ref{sec:gated}), speed with batches of different prompts (\S\ref{sec:mixed}) and task accuracy (\S\ref{sec:acc}). The remaining sections ask whether feature novelty is a good halting signal (\S\ref{sec:cp2}) and test cache carry-forward (\S\ref{sec:kv}) and quantized models (\S\ref{sec:quant}). Latencies are decode-only milliseconds per decode step (one new token for each sequence in the batch) with greedy decoding, and gated perplexities are ratios to full depth on text not used for calibration (\S\ref{sec:kv} reports absolute values). Gated savings are reported as the reduction in decode latency, so ``14\% faster'' means 14\% lower latency than full depth.
+
+\subsection{Engine speed}\label{sec:engine}
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.62\linewidth]{figures/engine_speed.pdf}
+\caption{Batch-1 decode latency at a fixed depth (TML 3 passes, its post-trained depth; Inkling 2 Mini 3; Ouro 4; Huginn 32): each model's own \ttt{generate()} vs the ASH engine with gating off. Both run the same model at the same depth and agree up to numerical noise.}
+\label{fig:engine}
+\end{figure}
+Figure~\ref{fig:engine} isolates the decode engine: both bars run the same number of passes, so the arithmetic is the same and only the way the work is issued to the GPU differs. Both sides are timed at batch 1 with greedy decoding after a short warm-up and exclude prefill. For \ttt{generate()} we subtract the time of a 1-token run from that of a 25-token run (49 for Ouro), one run each. For the ASH engine we take its own decode timer, the better of two runs, which slightly favours ASH. The \ttt{generate()} baselines for Ouro and Huginn ran in separate environments with a different Transformers release from the ASH runs. The engine is 7.9$\times$ faster than TML's own decoder (252.6 $\to$ 31.9\,ms), 6.3$\times$ on Inkling 2 Mini (204.4 $\to$ 32.3\,ms), 2.6$\times$ on Ouro-1.4B, 2.5$\times$ on Ouro-2.6B and 1.2$\times$ on Huginn (116.9 $\to$ 99.2\,ms).
+
+The size of the gain tracks how launch-bound each model's own decoder is. Because a decode step at batch 1 does little arithmetic per kernel, launching kernels and synchronizing with the host dominate its cost. Eager TML decode launches about 22{,}000 kernels per token, which keep the GPU busy for only about 48\,ms, while TML's own decoder takes 253\,ms per token. The two mixture-of-experts models (TML and Inkling 2 Mini, 128 experts with 8 active per token) gain the most. Each of their tokens is routed through 8 small expert MLPs per layer, and small kernels are what graph replay removes. Ouro is dense and gains 2.5--2.6$\times$. Huginn gains least. Its layers are wider (hidden size 5{,}280) and do more arithmetic per kernel, and its own decoder already keeps the GPU busier, leaving less idle time to remove.
+
+These gains come from the engine, not from gating. Every gated result below is measured against this engine at full depth, not against the model's own \ttt{generate()}. This is the stricter baseline for gating, because a fixed per-decision cost is a larger share of a 23\,ms Ouro-1.4B engine step than of the 59\,ms step of Ouro's own \ttt{generate()}. At batch 8 both sides run eagerly.
+
+\subsection{Gated speed and perplexity}\label{sec:gated}
+\begin{figure}[H]
+\centering
+\includegraphics[width=\linewidth]{figures/gated_speed.pdf}
+\caption{Decode latency of the auto-mode choice vs full depth on the same engine. Row labels give average passes and perplexity relative to full depth, measured through the real gated decode loop with a decision at every token (see text for chunked settings). Bars are the auto-mode sweep's single measurements, and batch-8 bars repeat one prompt across the batch (see \S\ref{sec:mixed} for batches of different prompts); the interleaved re-timing in the text gives Ouro-1.4B 14\% and 20\% and Ouro-2.6B 17\% and 9\% (batch 1 and 8).}
+\label{fig:gated}
+\end{figure}
+Auto mode deploys a configuration only if it is at least 3\% faster than full depth and within 1\% of its perplexity, both measured through the real decode loop. Figure~\ref{fig:gated} shows its choices. The sweep times each configuration on one held-out prompt, decoding 16 tokens, and keeps the better of two runs. At batch 8, the sweep and the re-timings below repeat one prompt 8 times, so every row makes the same halting decisions. \S\ref{sec:mixed} shows that this overstates the savings for batches of different prompts. Every deployed configuration uses the fast threshold preset with one decision per four tokens, except Ouro-2.6B at batch 8, which uses the entry snapshot alone and decides every token. The fast preset allows up to 10\% token-level false stops by our strict definition (KL $\ge$ 0.05 or an argmax change), yet perplexity stays within 0.4\% of full depth, so most of these stops change the next-token distribution only slightly. One caveat applies to all chunked settings. Auto mode's perplexity check, and the average passes it reports, make a halting decision at every token even when chunk mode is selected. The perplexities and pass counts in Figure~\ref{fig:gated} therefore belong to the same thresholds deciding every token, while the latencies belong to the chunked setting, which reuses a token's depth for the next three tokens without checking them. The task-accuracy runs (\S\ref{sec:acc}) and the re-timings decode with chunk mode as deployed. Auto mode's preference for the most permissive preset and the fewest decisions suggests that per-decision overhead, more than the thresholds, limits the savings.
+
+\textbf{Huginn} benefits most. It runs 32 recurrent steps by default, and with the gate deciding at every token it uses 16.7 on average, a 48\% cut in steps at a 0.4\% perplexity change. That setting is 43\% faster at batch 1 (98.1 $\to$ 56.2\,ms). The deployed chunked setting is 45\% faster at batch 1 (53.5\,ms) and 42\% faster at batch 8 with a repeated prompt (163.0 $\to$ 93.8\,ms). Latency falls almost in proportion to the steps saved, which means the gate's own cost is small relative to a 32-step unroll. Combined with the engine, Huginn decodes 2.2$\times$ faster than its own \ttt{generate()} (116.9 $\to$ 53.5\,ms).
+
+\textbf{Ouro} gains 14--17\% at batch 1. Because the sweep's timings are short, we re-timed the deployed setting against full depth with interleaved runs (3 prompts $\times$ 7 repeats $\times$ 32 tokens, alternating the two configurations so that drift affects both) and report medians. Ouro-1.4B uses 3.21 of 4 passes on held-out text. It is 14\% faster at batch 1 (22.8 $\to$ 19.6\,ms) and 20\% faster at batch 8 with a repeated prompt (113.9 $\to$ 90.6\,ms), with 22\% fewer passes in the timed runs (the sweep had measured 13\% and 19\%). The smaller gain at batch 1 likely reflects decision overhead. A skipped pass of a small model saves only a few milliseconds, of which a fixed cost per decision takes a visible share. For Ouro-2.6B the sweep reported 7\% at batch 1 and 19\% at batch 8 (283.6 $\to$ 230.5\,ms), the latter with 3.78 passes, a 5.5\% pass reduction that cannot explain a 19\% saving. Re-timed, Ouro-2.6B is 17\% faster at batch 1 (45.0 $\to$ 37.5\,ms, 28\% fewer passes) and 9\% faster at batch 8 (236.0 $\to$ 213.8\,ms, 14\% fewer passes). The sweep's batch-8 figure was inflated, and the re-timed savings track the passes saved.
+
+\textbf{TML} is gated only between passes 3 and 5, since it was post-trained at 3. At batch 1 no gated configuration was 3\% faster than full depth, so auto mode kept all five passes. At batch 8 the gate saves 3\% (352.8 $\to$ 340.8\,ms) using 4.53 of 5 passes, and perplexity slightly improves ($\times$0.996), but with different prompts in the batch this setting is slower than full depth (\S\ref{sec:mixed}).
+
+\textbf{Inkling 2 Mini} is where auto mode declines to gate. Because it always runs three passes, the gate can only stop a token after one or two. We re-ran its auto-mode sweep, and its engine timing in Figure~\ref{fig:engine}, after the eager/graph alignment of \S\ref{sec:impl}. No gated setting is faster than full depth at batch 1 (31.4\,ms, against 31.6\,ms for the best gated setting), and at batch 8 the best saves 0.8\% (190.8 $\to$ 189.2\,ms) for a 1.6\% perplexity increase. Across all gated settings the average stays between 2.80 and 3.00 passes, so there is little compute to save and the decisions cost about as much as the skipped passes. More permissive settings raise perplexity by 13--14\% (snapshot gate, fast preset) and up to 40\% (hybrid score). Auto mode therefore keeps all three passes at both batch sizes, and \S\ref{sec:acc} shows that the rejected setting also loses task accuracy. Post-trained at a fixed depth, Inkling 2 Mini leaves little that is safe to skip.
+
+\textbf{Cache policy.} In the same auto-mode sweeps, leaving halted tokens' deeper cache slots empty and masked raised perplexity over full depth by 8.4\% on Ouro-1.4B and 78\% on Huginn at the balanced preset, against $-0.5$\% and +1.5\% when filling them. \S\ref{sec:kv} examines this directly.
+
+\subsection{Batches of different prompts}\label{sec:mixed}
+Every batch-8 timing so far repeats one prompt across the batch, so all eight rows make the same halting decisions and halt together. In real serving the rows are different prompts and halt at different passes. To measure the difference we timed batch 8 both ways on a second GPU, an NVIDIA H200, with the interleaved protocol of \S\ref{sec:gated}. We used three groups of eight held-out prompts of 128 tokens, each group mixing prose, reasoning and code, and 5 alternating repeats of 32 decoded tokens per configuration. ``Repeated'' uses each group's first prompt eight times; ``mixed'' uses all eight. The gated setting is auto mode's choice for each batch size.
+
+\begin{table}[H]
+\centering\small
+\begin{tabular}{lccc}
+\toprule
+& batch 1 & \multicolumn{2}{c}{batch 8}\\
+\cmidrule(lr){3-4}
+Model & & one prompt $\times$ 8 & 8 different prompts\\
+\midrule
+Huginn & +33.9\% (50\%) & +25.3\% (50\%) & \textbf{+15.6\%} (51\%)\\
+Ouro-1.4B & +1.1\% (16\%) & +19.1\% (20\%) & \textbf{$-$0.5\%} (20\%)\\
+Ouro-2.6B & +9.9\% (19\%) & +2.7\% (4\%) & \textbf{$-$5.6\%} (7\%)\\
+TML & full depth & +0.9\% (10\%) & \textbf{$-$6.1\%} (11\%)\\
+\bottomrule
+\end{tabular}
+\caption{Decode speedup of the deployed gated setting over full depth on an H200 (positive is faster; medians of 15 interleaved runs per cell), with the reduction in average passes per token in parentheses. With eight different prompts the gate skips at least as many passes as before, but only Huginn still saves time.}
+\label{tab:mixed}
+\end{table}
+
+With different prompts the gate skips at least as large a share of passes as with a repeated prompt, but the time saved largely disappears (Table~\ref{tab:mixed}). Huginn alone decodes faster (15.6\%, against 25.3\% with a repeated prompt). Ouro-1.4B is at parity, and Ouro-2.6B and TML are 5.6\% and 6.1\% slower than full depth. Batched decoding runs eagerly, without the graph replay used at batch 1. An eager batch-8 step takes 6.2$\times$ as long as a graphed batch-1 step on Ouro-1.4B (114 vs 18.3\,ms) and 2.9$\times$ on Huginn, so this path is far from the near-constant cost per step that a weight-bound batch would have. We did not profile it, but a pass in this path launches the same kernels whether all eight rows or only some of them still need it, and removing halted rows from the batch adds gathers and cache copies. The batch therefore saves time only when every row has halted. Copies of one prompt halt together and overstate the saving. With 4 or 5 passes, at least one of eight different rows usually still needs the last pass, so the batch runs it anyway and the gate adds nothing but overhead. Huginn's 32-step unroll leaves room for all eight rows to halt early. The batch-8 settings that auto mode deployed for Ouro and TML would therefore not speed up batches of different prompts, and for Ouro-2.6B and TML would slow them down. Turning skipped passes into time at batch $>1$ needs graph replay for batched steps and possibly a scheduler that refills finished rows (continuous batching), neither of which ASH has yet.
+
+The H200 also shows that the batch-1 gains depend on the GPU. Ouro-1.4B is only 1.1\% faster (14\% on the RTX PRO 6000), Ouro-2.6B 9.9\% (17\%) and Huginn 33.9\% (45\%). On Ouro the gate also skips fewer passes on the H200 (16\% against 22\% on Ouro-1.4B, 19\% against 28\% on Ouro-2.6B), but that does not explain the Ouro-1.4B result, where 16\% fewer passes bought 1.1\%. One explanation is that a pass gets cheaper on the faster GPU while the gate's per-decision cost shrinks less, which lets that overhead absorb more of the saving. We did not re-run calibration or auto mode on the H200. These are the RTX PRO 6000 settings timed on a different GPU.
+
+\subsection{Task accuracy}\label{sec:acc}
+Perplexity on held-out text scores each token given the \emph{true} prefix, so a small error at one token cannot compound. In generation the model conditions on its own outputs, and a halting error early in a long answer can change everything after it. We therefore also measured task accuracy with greedy decoding, at full depth and with the gate, on the first 64 GSM8K test problems (4-shot, exact final answer, 192 new tokens) and the first 32 HumanEval problems (pass@1, programs executed against the unit tests). Both configurations decode the same prompts, in batches of 8 on one engine, and differ only in the gate. The chat-tuned models (Ouro-Thinking, Inkling 2 Mini) receive HumanEval as a chat message and up to 1{,}536 tokens, since they reason before writing code, and the function is taken from the first code block in the reply that defines it. The base models (Huginn, TML) receive the standard raw prompt and 320 tokens. The gated configuration is auto mode's batch-8 choice. For Inkling 2 Mini, where auto mode keeps full depth, we evaluate the fastest gated setting it measured and rejected, to see what that rejection avoided. Prompts and token budgets are deliberately simple, and absolute scores are below each model's published numbers (most visibly Huginn's GSM8K score). The comparison of interest is full depth against gated.
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{lrrrrrr}
+\toprule
+& \multicolumn{2}{c}{GSM8K (64)} & \multicolumn{2}{c}{HumanEval (32)} & \multicolumn{2}{c}{Passes (GSM / HE)}\\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}\cmidrule(lr){6-7}
+Model & full & gated & full & gated & full & gated\\
+\midrule
+Huginn & 14.1 & 12.5 & 46.9 & 53.1 & 32 / 32 & 16.9 / 11.9\\
+Ouro-1.4B & 76.6 & 73.4 & 71.9 & \textbf{59.4} & 4 / 4 & 2.99 / 2.93\\
+Ouro-2.6B & 76.6 & 79.7 & 71.9 & 65.6 & 4 / 4 & 3.59 / 3.35\\
+TML & 92.2 & 90.6 & 90.6 & 93.8 & 5 / 5 & 4.42 / 4.61\\
+Inkling 2 Mini$^\dagger$ & 75.0 & 67.2 & 90.6 & 87.5 & 3 / 3 & 2.96 / 2.89\\
+\bottomrule
+\end{tabular}
+\caption{Task accuracy (\%) at full depth and gated, greedy decoding, batch 8. One HumanEval problem is 3.1 points and one GSM8K problem 1.6 points. $^\dagger$Setting rejected by auto mode; Inkling 2 Mini is served at full depth.}
+\label{tab:acc}
+\end{table}
+
+On Huginn, Ouro-2.6B and TML, every difference is at most two problems in either direction, and the gated model is sometimes the more accurate one (Huginn +2 and TML +1 on HumanEval, Ouro-2.6B +2 on GSM8K). With 32--64 problems a two-problem swing is within sampling noise, and on these models the gate saves 8--63\% of passes without a measurable accuracy cost. Huginn is the clearest case. On HumanEval it halts after 11.9 of 32 steps on average, fewer than on GSM8K or the perplexity texts, and still solves 17 problems against 15 at full depth.
+
+Ouro-1.4B is the exception. The gate cuts passes by 25--27\% on the two tasks and costs 2 of 64 GSM8K problems, within noise, but 4 of 32 HumanEval problems (71.9 $\to$ 59.4\%), a larger swing than on any other model. A plausible cause is answer length. HumanEval replies run to over a thousand tokens of reasoning before the code, so a token-level false stop that barely moves perplexity has many more chances to send a long greedy generation down a different path. The ``fast'' preset, which auto mode picks on Ouro-1.4B because it stays within the 1\% perplexity tolerance, tolerates up to 10\% false stops, and perplexity alone does not catch this cost. The held-out text that auto mode uses is also short (6 prompts of 128 tokens), which may make its tolerance too permissive. A deployment that cares about long generations should use a stricter preset or include a generation-based check in auto mode, and the conservative preset may recover some of the loss, but we have not measured it.
+
+Inkling 2 Mini supports auto mode's decision. The rejected setting skips only 1--4\% of passes but loses 5 GSM8K problems and 1 HumanEval problem. A 1.6\% perplexity increase, just over the tolerance, already comes with this loss, so for this model the tolerance does not look too strict.
+
+Only 0--42\% of gated answers are token-for-token identical to full depth (0\% on Ouro HumanEval, 42\% on TML GSM8K). That is expected under greedy decoding, where one different token changes everything after it. Table~\ref{tab:acc} therefore scores final answers. The accuracy runs' wall-clock times are not used for speed, because two evaluations sometimes shared the GPU. The interleaved re-timings above are the latency measurement.
+
+\subsection{Is novelty a better halting signal?}\label{sec:cp2}
+\begin{table}[H]
+\centering\small
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{lccccc}
+\toprule
+Signal (out-of-sample AUROC) & TML & Ouro-1.4B & Ouro-2.6B & Huginn & Inkling 2 Mini\\
+\midrule
+ASH novelty, best snapshot score & 0.55 & 0.80 & 0.76 & 0.90 & 0.66\\
+State change (free) & 0.58 & 0.78 & 0.78 & 0.90 & 0.45\\
+Model's own signal (messages / Ouro exit gate) & 0.56 & 0.86 & 0.86 & -- & 0.59\\
+Logit KL to previous pass (coda + head per check) & 0.84 & 0.90 & 0.91 & 0.95 & 0.92\\
+Output entropy (coda + head per check) & 0.77 & 0.85 & 0.84 & 0.71 & 0.95\\
+\bottomrule
+\end{tabular}}
+\caption{How well each signal predicts that further passes would still change the prediction (out-of-sample AUROC on benchmark text never used in calibration).}
+\label{tab:auroc}
+\end{table}
+The question behind ASH's design is whether the activation of new features in the next pass is a better halting signal than cheaper alternatives. We measure it in two steps: how well each signal \emph{ranks} decisions (AUROC, Table~\ref{tab:auroc}), and how much compute each saves once its threshold is set for a fixed error rate (Figure~\ref{fig:matched}). As in calibration, a decision after pass $p$ is labelled ``still thinking'' when its prediction still differs from the final pass's (KL $\ge$ 0.05 or a different argmax). An AUROC of 0.5 is chance and 1.0 a perfect ranking.
+
+On ranking, the answer is mostly negative. Novelty is about as predictive as the free hidden-state change on Ouro-1.4B (0.80 vs 0.78), Ouro-2.6B (0.76 vs 0.78) and Huginn (0.90 vs 0.90), and worse on TML (0.55 vs 0.58). On every model the most predictive signal reads the output distribution. It is consecutive-pass logit KL on four models (0.84--0.95) and output entropy and top-probability confidence on Inkling 2 Mini (both 0.95, against 0.92 for KL). Ouro's trained exit gate (0.86) also beats novelty on both Ouro sizes. Novelty clearly beats the other cheap signals only on Inkling 2 Mini (0.66, against 0.45 for state change and 0.59 for the model's own messages). These rankings carry over from calibration to new text. In-sample AUROCs are within about 0.05 of the out-of-sample ones (for example Ouro-1.4B novelty 0.80 vs 0.80, Ouro's exit gate 0.88 vs 0.86, Inkling novelty 0.69 vs 0.66, TML novelty 0.60 vs 0.55), so the negative result is not an artifact of overfitting.
+
+Ranking is only half of the comparison, because each signal has a cost. A free signal that ranks slightly worse can still save more compute than an accurate one that must run the output head at every check. Figure~\ref{fig:matched} therefore compares total compute, estimated in FLOPs by the cascade simulation and including each signal's own cost, at the balanced 5\% false-stop target, with thresholds fit on calibration data and applied to benchmark text. On Huginn the ASH cascade (0.60 of full compute) is level with state change (0.58), and running all units instead of a sample does best (0.56). Logit KL, despite the highest AUROC, costs 0.61 because it runs the coda and head at every check. On Ouro, whose ``coda'' is only the output head, logit KL is cheapest (0.81 and 0.74). On TML the free state signals (0.81) beat the cascade (0.88). On Inkling 2 Mini every cheap signal saves at most 3\% (ASH hybrid 0.97, cascade 0.98, state change 0.99), and the head-based signals cost \emph{more} than full depth (1.26) because running the coda and output head after each of three passes outweighs what they save.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.92\linewidth]{figures/matched_compute.pdf}
+\caption{Estimated compute (simulated FLOPs, including each signal's own cost) relative to full depth at the balanced target (5\% false-stop rate), out of sample. Lower is better. These are not wall-clock times. \S\ref{sec:gated} reports measured latency.}
+\label{fig:matched}
+\end{figure}
+
+\begin{table}[H]
+\centering\small
+\begin{tabular}{lcccccc}
+\toprule
+& \multicolumn{2}{c}{importance (70/30)} & \multicolumn{2}{c}{uniform} & \multicolumn{2}{c}{all units}\\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}\cmidrule(lr){6-7}
+Model & compute & false stop & compute & false stop & compute & false stop\\
+\midrule
+TML & 0.88 & 2.3\% & 0.87 & 2.6\% & 0.89 & 2.2\%\\
+Ouro-1.4B & 0.87 & 6.0\% & 0.85 & 5.5\% & 0.86 & 6.6\%\\
+Ouro-2.6B & 0.83 & 5.8\% & 0.83 & 5.3\% & 0.83 & 5.4\%\\
+Huginn & 0.60 & 3.6\% & 0.59 & 3.8\% & 0.56 & 4.0\%\\
+Inkling 2 Mini & 0.98 & 3.3\% & 0.98 & 3.3\% & 0.98 & 3.2\%\\
+\bottomrule
+\end{tabular}
+\caption{Snapshot unit selection, ASH cascade at the balanced target, out of sample; compute is simulated FLOPs relative to full depth. Importance ordering gives no measurable advantage over a uniform sample, and using every unit helps only slightly.}
+\label{tab:sampling}
+\end{table}
+Table~\ref{tab:sampling} isolates the sampling part of the design. ASH reads about 10\% of the next layer's MLP units, chosen by an offline importance ranking (70\% top-leverage units, 30\% random). We compare that against a uniform random 10\% and against reading every unit. All three land within 0.04 of each other in compute and within about one percentage point in false stops on every model, and reading every unit helps only on Huginn (0.56 vs 0.60). If the snapshot were missing information that the full layer holds, the all-units column would be clearly better, and it is not. This points to the novelty signal itself, rather than the sampling of units, as the limiting factor.
+
+\subsection{KV carry-forward under random halting}\label{sec:kv}
+Per-token halting creates a problem that fixed-depth decoding does not have. Each pass keeps its own KV cache, so when a token stops after pass $p$, the deeper passes have no keys or values for it, yet later tokens that run those passes still attend to it. ASH fills the missing slots with the token's last computed pass (carry-forward). The alternative is to leave them empty and mask them out. To test the cache policy apart from any gate, we halt each decoded token at random with probability $q$ after a fixed pass and measure teacher-forced perplexity on WikiText-103 test, GSM8K test and HumanEval (Table~\ref{tab:kv}). TML uses 6 texts of 192 tokens per source at 3 passes, and Huginn 4 texts of 160 tokens per source at 16 recurrent steps.
+
+When only some tokens halt ($q<1$), masking is worse than carry-forward in every cell but one (TML GSM8K after 2 passes at $q=0.5$, 2.05 vs 2.06). On Huginn, halting half the tokens after 8 steps raises WikiText perplexity from 12.0 to 20.2 with masking but only to 13.4 with carry-forward, and masking is then worse than halting \emph{every} token (14.3). On TML, carry-forward at $q\le 0.5$ stays within 3\% of full depth on all three sources, while masking costs up to 12\%. At $q=1$ no decoded token runs the deeper passes, and the two policies give nearly the same perplexity (identical on Huginn, within 0.03 on TML). A plausible explanation is that a masked token disappears from the deeper passes' context, so later tokens that do run those passes attend over a sequence with holes in it, which the model never saw in training. Carry-forward instead gives them the closest available stand-in, the same token's representation from an earlier pass. Random halting is a stress test, not the gate. The gate halts tokens it predicts are done, and the auto-mode measurements in Figure~\ref{fig:gated} show perplexity changes under 0.5\%.
+
+\begin{table}[H]
+\centering\small
+\begin{tabular}{llcccccc}
+\toprule
+& & \multicolumn{2}{c}{WikiText-103} & \multicolumn{2}{c}{GSM8K} & \multicolumn{2}{c}{HumanEval}\\
+\cmidrule(lr){3-4}\cmidrule(lr){5-6}\cmidrule(lr){7-8}
+Model & halting & fill & mask & fill & mask & fill & mask\\
+\midrule
+TML & none (3 passes) & \multicolumn{2}{c}{9.57} & \multicolumn{2}{c}{2.05} & \multicolumn{2}{c}{1.36}\\
+ & after 1, $q=0.25$ & \textbf{9.56} & 10.49 & \textbf{2.11} & 2.15 & \textbf{1.39} & 1.49\\
+ & after 1, $q=0.5$ & \textbf{9.69} & 10.71 & \textbf{2.11} & 2.17 & \textbf{1.39} & 1.46\\
+ & after 1, $q=1$ & 9.91 & \textbf{9.88} & 2.15 & 2.15 & 1.40 & 1.40\\
+ & after 2, $q=0.25$ & \textbf{9.54} & 9.82 & \textbf{2.06} & 2.08 & \textbf{1.37} & 1.41\\
+ & after 2, $q=0.5$ & \textbf{9.57} & 9.85 & 2.06 & \textbf{2.05} & \textbf{1.37} & 1.41\\
+ & after 2, $q=1$ & 9.67 & \textbf{9.66} & 2.07 & 2.07 & 1.38 & 1.38\\
+\midrule
+Huginn & none (16 steps) & \multicolumn{2}{c}{11.95} & \multicolumn{2}{c}{2.66} & \multicolumn{2}{c}{2.17}\\
+ & after 4, $q=0.25$ & \textbf{14.87} & 20.42 & \textbf{3.15} & 5.36 & \textbf{2.50} & 3.19\\
+ & after 4, $q=0.5$ & \textbf{16.55} & 24.40 & \textbf{3.62} & 6.95 & \textbf{2.77} & 4.45\\
+ & after 4, $q=1$ & 24.68 & 24.68 & 4.51 & 4.51 & 3.34 & 3.34\\
+ & after 8, $q=0.25$ & \textbf{13.07} & 18.05 & \textbf{2.76} & 4.72 & \textbf{2.24} & 2.78\\
+ & after 8, $q=0.5$ & \textbf{13.38} & 20.17 & \textbf{2.84} & 5.75 & \textbf{2.27} & 3.55\\
+ & after 8, $q=1$ & 14.31 & 14.31 & 2.95 & 2.95 & 2.33 & 2.33\\
+\bottomrule
+\end{tabular}
+\caption{Perplexity when a random fraction $q$ of decoded tokens halt after the given pass, with deeper cache slots filled from the last completed pass (fill) or left empty and masked (mask). Lower is better; bold marks the better policy where they differ.}
+\label{tab:kv}
+\end{table}
+
+\subsection{Quantized models}\label{sec:quant}
+\begin{table}[H]
+\centering\small
+\begin{tabular}{lcccccc}
+\toprule
+& \multicolumn{3}{c}{Ouro-1.4B} & \multicolumn{3}{c}{Huginn-0125}\\
+\cmidrule(lr){2-4}\cmidrule(lr){5-7}
+Format & size (GB) & ppl vs bf16 & equivalence & size (GB) & ppl vs bf16 & equivalence\\
+\midrule
+bf16 & -- & 1.000 & pass & -- & 1.000 & pass\\
+GPTQ int4 (group 128) & 1.05 & 1.086 & pass & 3.07 & 1.030 & pass\\
+GGUF Q8\_0 & 1.62 & 1.001 & pass & 4.48 & 1.000 & pass\\
+GGUF Q4\_0 & 0.95 & 1.029 & pass & 2.70 & 1.022 & pass\\
+\bottomrule
+\end{tabular}
+\caption{Quantized exports (units permuted before quantizing), full depth. The wrapper reproduces each quantized model's own forward. Inkling 2 Mini is not re-quantized: its expert weights, the bulk of the checkpoint, already ship in NVFP4.}
+\label{tab:quant}
+\end{table}
+A looped model reuses the same weights on every pass, so any rounding error is applied again each time the loop runs, and the wrapper must still reproduce the quantized model within the equivalence tolerance for the gate's calibration to hold. Table~\ref{tab:quant} reports the perplexity cost and the equivalence check. All quantized exports pass the wrapper's equivalence check against the quantized model itself, so ASH runs them with the same guarantees as bf16. GGUF Q8\_0 is effectively lossless on both models (+0.1\% and +0.0\% perplexity).
+
+At 4 bits Huginn holds up better than Ouro-1.4B (GPTQ +3.0\% vs +8.6\% perplexity; Q4\_0 +2.2\% vs +2.9\%), despite running its core 32 times per token. On both models GGUF Q4\_0 is smaller than our GPTQ int4 and costs less perplexity, by a wide margin on Ouro-1.4B. Two differences may explain it. Q4\_0 stores a scale for every 32 weights and our GPTQ export one per 128, and our GPTQ export calibrates on 8 prompts of 256 tokens by default. We have not tested finer groups or larger calibration sets. Because re-quantizing an already-4-bit model stacks two rounding errors, for Inkling 2 Mini we ship its official NVFP4 weights with an ASH calibration rather than a GPTQ or GGUF export.
+
+\section{Discussion and limitations}
+\paragraph{When halting pays.} The results point to three conditions. The first is headroom. The gate can only skip passes the model would otherwise run, so a 32-step unroll (Huginn) offers far more than 4 passes (Ouro), passes 4--5 (TML) or a fixed 3 (Inkling 2 Mini). The second is the cost of a decision relative to a pass. If each check costs a roughly fixed amount, a faster GPU or a smaller model leaves less net saving, which fits the H200 results. The third is synchronization. Beyond batch size 1 the batches we timed saved time only when every row had halted, so shallow loops gained nothing from per-token halting. These batches ran eagerly and paid for removing halted rows, so a graphed batch-8 engine could change this picture. A scheduler that refills finished rows (continuous batching) might recover the skipped passes as time, but we have not tested one. Auto mode measures the first two on the GPU it runs on, but it timed batches with a repeated prompt and so missed the third.
+
+\paragraph{Quality.} A perplexity tolerance measured on short held-out text did not catch the HumanEval loss on Ouro-1.4B. Long generations need a generation-based check in auto mode or a stricter preset.
+
+\paragraph{The negative result.} Feature novelty is a reasonable halting signal but not a better one. Free hidden-state change matches it on Ouro and Huginn and beats it slightly on TML. Signals that read the output distribution are more predictive on every model, and Ouro's trained exit gate also beats it. Importance-ordered unit selection adds nothing over a uniform sample. The rest of the system does not depend on this signal and would work with any of the alternatives.
+
+\paragraph{Limitations.} Calibration, auto mode and all results except \S\ref{sec:mixed} use the RTX PRO 6000 and batch sizes 1 and 8. Batches of different prompts were timed only on an H200, with three groups of prompts and without re-calibrating on that GPU. Calibration uses 6k--13k tokens per model, and auto mode selects on perplexity measured on only 4--6 short held-out prompts. Single-sweep timings are noisy. For Ouro-2.6B the sweep overstated the batch-8 saving until interleaved re-timing corrected it, and only the two Ouro models were re-timed. Task accuracy was measured once, with greedy decoding on 64 GSM8K and 32 HumanEval problems, so differences of one or two problems are not significant. Only one gated setting per model was scored, so whether a stricter preset avoids Ouro-1.4B's HumanEval loss is untested. TML-family models were evaluated only with bf16 activations. Batched decoding, including the task-accuracy runs, uses the eager path with row compaction and no continuous batching. Auto mode does not apply chunk mode when it measures perplexity (\S\ref{sec:gated}), and the released server applies the batch-1 choice to every batch, so the batch-8 choices in Figure~\ref{fig:gated} are not yet used in serving. Finally, the threshold search draws stage-0 and entry thresholds only from the lowest 10\% of still-thinking scores. On TML this leaves the cascade at 2.3\% false stops against the 5\% target (Table~\ref{tab:sampling}) and makes the balanced and fast presets identical, so \S\ref{sec:cp2} likely overstates the TML cascade's compute.
+
+\paragraph{Next steps.} Several changes follow from these results, none of them tested yet. Graph replay for batched steps would remove the eager overhead in batch-8 steps, for full depth and gating alike. A lighter decision path, with fewer host synchronizations and the halt bookkeeping inside the graphs, would reduce the per-decision cost that likely limits Ouro on the H200. Auto mode should measure chunked settings as deployed, time batches of different prompts and check long generations. Two directions go beyond deciding before each pass. In self-speculative decoding a shallow pass count drafts several tokens and full depth verifies them in one forward, which keeps greedy output equal to full depth's up to numerical noise. For Huginn, each token's recurrence could start from the previous token's final state instead of a random one.
+
+\section{Conclusion}
+In our measurements, per-token adaptive depth in looped transformers saved decode time only under three conditions: a deep loop, a pass that costs much more than a halting decision, and, in our batched decoder, rows that halt together. Measured against the graph-replayed engine, Huginn meets them. Its decode latency falls by 45\% at batch size 1 and by 16\% in batches of different prompts on the H200, without a measurable loss in task accuracy. Ouro is 14--17\% faster at batch size 1 on the RTX PRO 6000 but saves nothing in batches of different prompts, and TML and Inkling 2 Mini gain little or nothing. Perplexity alone did not protect long generations. The feature-novelty signal that motivated ASH is no better than cheap alternatives. The engine, the cache handling and measurement-based deployment do not depend on it and work with any halting signal.
+
+\paragraph{Scope of this study.} This is a preliminary study with a limited compute budget. All experiments ran in roughly 10 hours of GPU time on NVIDIA RTX PRO 6000 machines, plus under an hour on an NVIDIA H200 for \S\ref{sec:mixed}. Several deeper analyses were not done for lack of compute, including task-accuracy scoring of every threshold preset, larger evaluation sets with repeated or sampled runs, more batch sizes, and calibration and evaluation on longer contexts.
+
+\section*{Released checkpoints}\addcontentsline{toc}{section}{Released checkpoints}
+Calibrated checkpoints that run through ASH: Huginn-0125 (\url{https://huggingface.co/Flownium/ASH-huginn-0125}), Ouro-1.4B-Thinking (\url{https://huggingface.co/Flownium/ASH-Ouro-1.4B-Thinking}) and Inkling 2 Mini (\url{https://huggingface.co/Flownium/ASH-Inkling-2-Mini}). The Huginn and Ouro repositories include the GPTQ and GGUF exports of Table~\ref{tab:quant}, and Inkling 2 Mini uses its official NVFP4 weights.
+
+\bibliographystyle{abbrvnat}
+\phantomsection\addcontentsline{toc}{section}{References}
+\bibliography{refs}
+
+\appendix
+\section{Reproducibility}
+Code, calibrations, raw results and run scripts are in the ASH repository (\url{https://github.com/itsflownium/ash}). \ttt{scripts/resume\_queue.sh} re-runs the calibration, speed, AUROC, KV and quantization experiments, \ttt{scripts/final\_queue.sh} the Inkling 2 Mini auto-mode re-run, the Ouro re-timing and the task-accuracy evaluations, and \ttt{scripts/mixed\_queue.sh} the batch timings of \S\ref{sec:mixed}. All three skip finished steps. All numbers in this paper are read from the JSON files in \ttt{results/} and \ttt{src/ash/calibrations/}.
+\end{document}
